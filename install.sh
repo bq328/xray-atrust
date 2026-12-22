@@ -9,8 +9,9 @@
 set -Eeuo pipefail
 
 APP_NAME="xray-atrust"
-VERSION="1.0.0"
+VERSION="1.1.0"
 DEFAULT_DOMAIN="a-trust.at"
+ALT_DOMAIN="venus.web.telegram.org"
 DEFAULT_PORT="443"
 DEFAULT_PATH="/ws"
 
@@ -54,17 +55,20 @@ trap 'on_err "${LINENO}" "$?"' ERR
 usage() {
   cat <<'EOF'
 xray-atrust — Xray 免流节点一键安装脚本
-默认伪装域名：a-trust.at（Red Bull 免流域名）
+支持伪装域名：a-trust.at（默认，Red Bull 免流）/ venus.web.telegram.org / 自定义域名或 IP
 
 用法：
-  sudo bash install.sh [install] [选项]     安装 / 重装（默认命令）
+  sudo bash install.sh                     交互管理菜单（终端下）；无终端时默认安装
+  sudo bash install.sh [install] [选项]     安装 / 重装；终端下会询问域名和端口
+  sudo bash install.sh menu                打开管理菜单
   sudo bash install.sh status               查看运行状态
   sudo bash install.sh info                 查看节点信息和客户端配置
+  sudo bash install.sh health               测试节点健康状况（别名 check / test）
   sudo bash install.sh uninstall [--keep-xray]  卸载节点
   sudo bash install.sh help                 显示帮助
 
 install 选项：
-  -d, --domain <域名>   伪装 SNI / Host，默认 a-trust.at
+  -d, --domain <域名/IP> 伪装 SNI / Host；默认 a-trust.at，可填 venus.web.telegram.org 或自定义域名/IP
       --port <端口>     监听端口，默认 443
       --path <路径>     WebSocket 路径，默认 /ws
       --uuid <UUID>     指定 UUID；默认保留已有 UUID 或自动生成
@@ -72,13 +76,17 @@ install 选项：
       --server <地址>   客户端连接使用的服务器 IP / 域名；默认自动探测公网 IPv4
       --no-firewall     不自动修改本机 ufw / firewalld
       --upgrade         即使已安装 Xray，也运行官方脚本升级
+  -y, --yes, --non-interactive
+                        不询问，直接使用命令行参数 / 已保存值 / 默认值
   -h, --help            显示帮助
 
 示例：
   sudo bash install.sh
+  sudo bash install.sh --domain venus.web.telegram.org --port 8443 --yes
+  sudo bash install.sh --domain 203.0.113.20 --port 443 --server 198.51.100.10 --yes
   sudo bash install.sh --server 203.0.113.10
-  sudo bash install.sh --domain a-trust.at --port 443 --path /ws
-  sudo bash install.sh info
+  sudo bash install.sh health
+  sudo bash install.sh uninstall --yes
 EOF
 }
 
@@ -92,6 +100,10 @@ init_defaults() {
   open_firewall="1"
   upgrade_xray="0"
   keep_xray="0"
+  assume_yes="0"
+  domain_from_cli="0"
+  port_from_cli="0"
+  meta_loaded="0"
 }
 
 load_meta() {
@@ -99,6 +111,7 @@ load_meta() {
     # The file is root-owned and written by this script.
     # shellcheck disable=SC1090
     source "${META_FILE}"
+    meta_loaded="1"
   fi
 }
 
@@ -108,19 +121,23 @@ parse_options() {
       -d|--domain)
         [[ $# -ge 2 ]] || die "$1 需要一个参数"
         domain="$2"
+        domain_from_cli="1"
         shift 2
         ;;
       --domain=*)
         domain="${1#*=}"
+        domain_from_cli="1"
         shift
         ;;
       --port)
         [[ $# -ge 2 ]] || die "$1 需要一个参数"
         port="$2"
+        port_from_cli="1"
         shift 2
         ;;
       --port=*)
         port="${1#*=}"
+        port_from_cli="1"
         shift
         ;;
       --path)
@@ -170,6 +187,10 @@ parse_options() {
         keep_xray="1"
         shift
         ;;
+      -y|--yes|--non-interactive)
+        assume_yes="1"
+        shift
+        ;;
       -h|--help)
         usage
         exit 0
@@ -187,21 +208,135 @@ require_root() {
   fi
 }
 
-validate_domain() {
-  domain="$(printf '%s' "${domain}" | tr '[:upper:]' '[:lower:]')"
-  [[ -n "${domain}" ]] || die "域名不能为空"
-  [[ "${#domain}" -le 253 ]] || die "域名太长：${domain}"
-  if [[ ! "${domain}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
-    die "域名格式不合法：${domain}（只填域名，例如 a-trust.at，不要带 https://）"
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value}"
+}
+
+lowercase() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+is_ipv4() {
+  local ip="$1" octet
+  local -a octets=()
+  [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS='.'
+  read -r -a octets <<<"${ip}"
+  (( ${#octets[@]} == 4 )) || return 1
+  for octet in "${octets[@]}"; do
+    (( 10#${octet} <= 255 )) || return 1
+  done
+}
+
+is_ipv6() {
+  local ip="$1" left right group total
+  local -a groups=()
+  [[ "${ip}" == *:* ]] || return 1
+  [[ "${ip}" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+  [[ "${ip}" != *:::* ]] || return 1
+
+  if [[ "${ip}" == *::* ]]; then
+    left="${ip%%::*}"
+    right="${ip#*::}"
+    [[ "${right}" != *::* ]] || return 1
+    total=0
+    if [[ -n "${left}" ]]; then
+      IFS=':' read -r -a groups <<<"${left}"
+      for group in "${groups[@]}"; do
+        [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+      done
+      total=$(( total + ${#groups[@]} ))
+    fi
+    if [[ -n "${right}" ]]; then
+      IFS=':' read -r -a groups <<<"${right}"
+      for group in "${groups[@]}"; do
+        [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+      done
+      total=$(( total + ${#groups[@]} ))
+    fi
+    (( total <= 7 )) || return 1
+  else
+    IFS=':' read -r -a groups <<<"${ip}"
+    (( ${#groups[@]} == 8 )) || return 1
+    for group in "${groups[@]}"; do
+      [[ "${group}" =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+    done
   fi
 }
 
-validate_port() {
-  [[ "${port}" =~ ^[0-9]{1,5}$ ]] || die "端口必须是数字：${port}"
-  port=$((10#${port}))
-  if (( port < 1 || port > 65535 )); then
-    die "端口超出范围（1-65535）：${port}"
+is_ip_address() {
+  is_ipv4 "$1" || is_ipv6 "$1"
+}
+
+canonical_ipv6() {
+  local ip="$1" left right group missing i
+  local -a head=() tail=() result=()
+  if [[ "${ip}" == *::* ]]; then
+    left="${ip%%::*}"
+    right="${ip#*::}"
+    if [[ -n "${left}" ]]; then
+      IFS=':' read -r -a head <<<"${left}"
+    fi
+    if [[ -n "${right}" ]]; then
+      IFS=':' read -r -a tail <<<"${right}"
+    fi
+    missing=$(( 8 - ${#head[@]} - ${#tail[@]} ))
+  else
+    IFS=':' read -r -a head <<<"${ip}"
+    missing=0
   fi
+
+  if (( ${#head[@]} > 0 )); then
+    for group in "${head[@]}"; do
+      result+=("$(printf '%x' "$((16#${group}))")")
+    done
+  fi
+  for (( i=0; i<missing; i++ )); do
+    result+=(0)
+  done
+  if (( ${#tail[@]} > 0 )); then
+    for group in "${tail[@]}"; do
+      result+=("$(printf '%x' "$((16#${group}))")")
+    done
+  fi
+
+  local IFS=':'
+  printf '%s' "${result[*]}"
+}
+
+is_valid_hostname() {
+  local host="$1"
+  [[ -n "${host}" && "${#host}" -le 253 ]] || return 1
+  [[ "${host}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+
+is_valid_domain_or_ip() {
+  local value="$1"
+  [[ -n "${value}" && "${#value}" -le 253 ]] || return 1
+  is_ip_address "${value}" || is_valid_hostname "${value}"
+}
+
+validate_domain_or_ip() {
+  domain="$(lowercase "$(trim "${domain}")")"
+  if ! is_valid_domain_or_ip "${domain}"; then
+    die "免流域名 / IP 格式不合法：${domain}（域名示例：a-trust.at；IP 示例：203.0.113.20；不要带 https://）"
+  fi
+}
+
+is_valid_port() {
+  local p="$1"
+  [[ "${p}" =~ ^[0-9]{1,5}$ ]] || return 1
+  (( 10#${p} >= 1 && 10#${p} <= 65535 ))
+}
+
+validate_port() {
+  if ! is_valid_port "${port}"; then
+    die "端口不合法：${port}（应为 1-65535 的数字）"
+  fi
+  port=$((10#${port}))
 }
 
 validate_path() {
@@ -221,6 +356,7 @@ validate_uuid() {
 
 validate_server_addr() {
   if [[ -n "${server_addr}" ]]; then
+    server_addr="$(trim "${server_addr}")"
     server_addr="$(printf '%s' "${server_addr}" | sed -e 's/^\[//' -e 's/\]$//')"
     if [[ ! "${server_addr}" =~ ^[A-Za-z0-9.:_-]+$ ]]; then
       die "服务器地址不合法：${server_addr}"
@@ -229,13 +365,130 @@ validate_server_addr() {
 }
 
 validate_inputs() {
-  validate_domain
+  validate_domain_or_ip
   validate_port
   validate_path
   validate_server_addr
   if [[ -n "${uuid}" ]]; then
     validate_uuid
   fi
+}
+
+http_host_for_target() {
+  if is_ipv6 "${domain}"; then
+    printf '[%s]' "${domain}"
+  else
+    printf '%s' "${domain}"
+  fi
+}
+
+can_prompt() {
+  if [[ -t 0 && -t 1 ]]; then
+    return 0
+  fi
+  if [[ -r /dev/tty && -w /dev/tty ]]; then
+    if (true </dev/tty >/dev/tty) 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+read_tty() {
+  local __var="$1" prompt_text="$2" __input=""
+  printf '%s' "${prompt_text}" >/dev/tty
+  if ! IFS= read -r __input </dev/tty; then
+    printf '\n' >/dev/tty
+    return 1
+  fi
+  printf -v "${__var}" '%s' "${__input}"
+  return 0
+}
+
+press_enter() {
+  local _
+  printf '\n按回车返回主菜单...' >/dev/tty
+  IFS= read -r _ </dev/tty || true
+}
+
+prompt_domain_selection() {
+  local current="${domain}" choice candidate custom
+  while true; do
+    printf '\n请选择免流域名（SNI / Host）：\n' >/dev/tty
+    printf '  1) a-trust.at（默认，Red Bull 免流）\n' >/dev/tty
+    printf '  2) venus.web.telegram.org\n' >/dev/tty
+    printf '  3) 自定义域名 / IP\n' >/dev/tty
+    printf '  当前值：%s\n' "${current}" >/dev/tty
+    if ! read_tty choice "请输入序号 [1-3，回车使用 ${current}]: "; then
+      return 1
+    fi
+    choice="$(trim "${choice}")"
+
+    if [[ -z "${choice}" ]]; then
+      candidate="${current}"
+    else
+      case "${choice}" in
+        1) candidate="${DEFAULT_DOMAIN}" ;;
+        2) candidate="${ALT_DOMAIN}" ;;
+        3)
+          if ! read_tty custom "请输入自定义免流域名或 IP [回车使用 ${current}]: "; then
+            return 1
+          fi
+          custom="$(trim "${custom}")"
+          if [[ -z "${custom}" ]]; then
+            candidate="${current}"
+          else
+            candidate="${custom}"
+          fi
+          ;;
+        *)
+          # 也允许直接输入域名 / IP，省一步选择。
+          candidate="${choice}"
+          ;;
+      esac
+    fi
+
+    candidate="$(lowercase "$(trim "${candidate}")")"
+    if is_valid_domain_or_ip "${candidate}"; then
+      domain="${candidate}"
+      return 0
+    fi
+    warn "无效的域名或 IP：${candidate}，请重新选择。"
+  done
+}
+
+prompt_port_selection() {
+  local choice
+  printf '\n端口设置（默认 443，可自定义）：\n' >/dev/tty
+  while true; do
+    if ! read_tty choice "请输入监听端口 [1-65535，回车使用 ${port}]: "; then
+      return 1
+    fi
+    choice="$(trim "${choice}")"
+    if [[ -z "${choice}" ]]; then
+      return 0
+    fi
+    if is_valid_port "${choice}"; then
+      port=$((10#${choice}))
+      return 0
+    fi
+    warn "端口无效：${choice}（请输入 1-65535 的数字）。"
+  done
+}
+
+prompt_install_settings() {
+  printf '\n================ 安装 / 重装设置 ================\n' >/dev/tty
+  if [[ "${meta_loaded}" == "1" ]]; then
+    printf '检测到已安装节点：回车可保留当前选择。\n' >/dev/tty
+  fi
+  if [[ "${domain_from_cli}" == "0" ]]; then
+    prompt_domain_selection || return 1
+  fi
+  if [[ "${port_from_cli}" == "0" ]]; then
+    prompt_port_selection || return 1
+  fi
+  printf '\n将使用：伪装域名/IP=%s，端口=%s，WS 路径=%s\n' "${domain}" "${port}" "${ws_path}" >/dev/tty
+  return 0
 }
 
 install_deps() {
@@ -307,15 +560,20 @@ detect_public_ip() {
 
 generate_cert() {
   mkdir -p "${XRAY_DIR}"
-  local tmp_key tmp_cert errlog
+  local tmp_key tmp_cert errlog san_type
   tmp_key="$(mktemp)"
   tmp_cert="$(mktemp)"
   errlog="$(mktemp)"
+  if is_ip_address "${domain}"; then
+    san_type="IP"
+  else
+    san_type="DNS"
+  fi
 
   if ! openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 3650 \
       -keyout "${tmp_key}" -out "${tmp_cert}" \
       -subj "/CN=${domain}" \
-      -addext "subjectAltName=DNS:${domain}" >"${errlog}" 2>&1; then
+      -addext "subjectAltName=${san_type}:${domain}" >"${errlog}" 2>&1; then
     cat "${errlog}" >&2
     rm -f "${tmp_key}" "${tmp_cert}" "${errlog}"
     die "生成自签证书失败（需要 OpenSSL 1.1.1 或更高版本）"
@@ -329,7 +587,43 @@ generate_cert() {
 
 cert_covers_domain() {
   [[ -s "${XRAY_CERT}" && -s "${XRAY_KEY}" ]] || return 1
-  openssl x509 -in "${XRAY_CERT}" -noout -checkhost "${domain}" >/dev/null 2>&1
+  if is_ip_address "${domain}"; then
+    if openssl x509 -in "${XRAY_CERT}" -noout -checkip "${domain}" >/dev/null 2>&1; then
+      return 0
+    fi
+  else
+    if openssl x509 -in "${XRAY_CERT}" -noout -checkhost "${domain}" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+
+  # 兼容不支持 -checkhost / -checkip 的旧 OpenSSL / LibreSSL：
+  # 读取生成的证书 SAN 文本再精确比对。本项目每次只生成一个 SAN。
+  local san_text entry_value want
+  san_text="$(openssl x509 -in "${XRAY_CERT}" -noout -text 2>/dev/null \
+    | sed -n '/Subject Alternative Name/{n;p;}' \
+    | tr ',' '\n' \
+    | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
+    | tr '[:upper:]' '[:lower:]' || true)"
+  while IFS= read -r entry_value; do
+    case "${entry_value}" in
+      "dns:"*)
+        [[ "${entry_value#dns:}" == "${domain}" ]] && return 0
+        ;;
+      "ip address:"*)
+        entry_value="${entry_value#ip address:}"
+        if is_ipv4 "${domain}"; then
+          [[ "${entry_value}" == "${domain}" ]] && return 0
+        elif is_ipv6 "${domain}"; then
+          want="$(canonical_ipv6 "${domain}")"
+          if is_ipv6 "${entry_value}" && [[ "$(canonical_ipv6 "${entry_value}")" == "${want}" ]]; then
+            return 0
+          fi
+        fi
+        ;;
+    esac
+  done <<<"${san_text}"
+  return 1
 }
 
 cert_fingerprint() {
@@ -347,6 +641,8 @@ write_server_config() {
   if [[ -f "${XRAY_CONFIG}" && ! -f "${META_FILE}" ]]; then
     cp -a "${XRAY_CONFIG}" "${XRAY_CONFIG}.bak"
     log "发现原有 Xray 配置，已备份到 ${XRAY_CONFIG}.bak"
+  elif [[ -f "${XRAY_CONFIG}" ]] && ! cmp -s "${XRAY_CONFIG}" "${XRAY_CONFIG}.bak"; then
+    cp -a "${XRAY_CONFIG}" "${XRAY_CONFIG}.bak"
   fi
 
   cat >"${XRAY_CONFIG}" <<EOF
@@ -409,19 +705,17 @@ write_meta() {
   mv -f "${tmp}" "${META_FILE}"
 }
 
-write_client_json() {
-  mkdir -p "${META_DIR}"
-  chmod 0700 "${META_DIR}"
-  local addr="${server_addr:-VPS_IP}"
-  local tmp="${CLIENT_JSON}.tmp"
+render_client_json() {
+  local addr="$1" local_port="$2" ws_host
+  ws_host="$(http_host_for_target)"
 
-  cat >"${tmp}" <<EOF
+  cat <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
     {
       "listen": "127.0.0.1",
-      "port": 10808,
+      "port": ${local_port},
       "protocol": "socks",
       "settings": { "udp": true }
     }
@@ -453,13 +747,22 @@ write_client_json() {
         },
         "wsSettings": {
           "path": "${ws_path}",
-          "host": "${domain}"
+          "host": "${ws_host}"
         }
       }
     }
   ]
 }
 EOF
+}
+
+write_client_json() {
+  mkdir -p "${META_DIR}"
+  chmod 0700 "${META_DIR}"
+  local addr="${server_addr:-VPS_IP}"
+  local tmp="${CLIENT_JSON}.tmp"
+
+  render_client_json "${addr}" 10808 >"${tmp}"
   chmod 0600 "${tmp}"
   mv -f "${tmp}" "${CLIENT_JSON}"
 }
@@ -470,8 +773,12 @@ build_link() {
     host="[${host}]"
   fi
   local encoded_path="${ws_path//\//%2F}"
+  local target_http_host sni_enc host_enc
+  target_http_host="$(http_host_for_target)"
+  sni_enc="$(printf '%s' "${domain}" | sed 's/%/%25/g; s/:/%3A/g')"
+  host_enc="$(printf '%s' "${target_http_host}" | sed 's/%/%25/g; s/:/%3A/g; s/\[/%5B/g; s/\]/%5D/g')"
   printf 'vless://%s@%s:%s?encryption=none&security=tls&sni=%s&alpn=http%%2F1.1&allowInsecure=1&type=ws&host=%s&path=%s#%s' \
-    "${uuid}" "${host}" "${port}" "${domain}" "${domain}" "${encoded_path}" "${domain}"
+    "${uuid}" "${host}" "${port}" "${sni_enc}" "${host_enc}" "${encoded_path}" "${domain}"
 }
 
 print_client_info() {
@@ -484,7 +791,7 @@ print_client_info() {
   printf '  UUID         : %s\n' "${uuid}"
   printf '  传输         : ws\n'
   printf '  路径         : %s\n' "${ws_path}"
-  printf '  Host         : %s\n' "${domain}"
+  printf '  Host         : %s\n' "$(http_host_for_target)"
   printf '  SNI / Peer   : %s\n' "${domain}"
   printf '  ALPN         : http/1.1\n'
   printf '  证书校验     : 客户端 JSON 用 pinnedPeerCertSha256 固定自签证书指纹\n'
@@ -532,9 +839,186 @@ open_firewall_port() {
   fi
 }
 
+port_open_loopback() {
+  local p="$1"
+  (exec 3<>"/dev/tcp/127.0.0.1/${p}") 2>/dev/null
+}
+
+port_listening_local() {
+  local p="$1" listeners
+  if command -v ss >/dev/null 2>&1; then
+    listeners="$(ss -lnt 2>/dev/null || true)"
+    grep -Eq "[:.]${p}[[:space:]]" <<<"${listeners}"
+  else
+    port_open_loopback "${p}"
+  fi
+}
+
+pick_free_loopback_port() {
+  local i candidate
+  for (( i=0; i<20; i++ )); do
+    candidate=$(( 20000 + RANDOM % 40000 ))
+    if ! port_open_loopback "${candidate}"; then
+      printf '%s' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+health_ok() {
+  printf '  %s[OK]%s   %s\n' "${c_green}" "${c_reset}" "$*"
+}
+
+health_bad() {
+  printf '  %s[FAIL]%s %s\n' "${c_red}" "${c_reset}" "$*"
+}
+
+do_health() {
+  require_root
+  [[ -f "${META_FILE}" ]] || die "还没有安装 xray-atrust，先运行：sudo bash install.sh"
+  find_xray || die "未找到 xray 可执行文件"
+
+  local failures=0 state direct_code code url tested_url="" tested_code=""
+  local tmp_dir client_pid socks_port ready=0 i
+  printf '\n'
+  log "开始测试节点健康状况（${APP_NAME} ${VERSION}）..."
+
+  # 1. systemd 服务
+  state="$(systemctl is-active xray 2>/dev/null || true)"
+  if [[ "${state}" == "active" ]]; then
+    health_ok "Xray 服务运行中（active）"
+  else
+    health_bad "Xray 服务未运行（状态：${state:-unknown}）"
+    failures=$(( failures + 1 ))
+  fi
+
+  # 2. 本地监听端口
+  if port_listening_local "${port}"; then
+    health_ok "TCP 端口 ${port} 正在本机监听"
+  else
+    health_bad "TCP 端口 ${port} 未监听"
+    failures=$(( failures + 1 ))
+  fi
+
+  # 3. 配置、证书、UUID、指纹
+  if "${XRAY_BIN}" run -test -c "${XRAY_CONFIG}" >/dev/null 2>&1; then
+    health_ok "服务端配置语法校验通过"
+  else
+    health_bad "服务端配置校验失败：${XRAY_CONFIG}"
+    failures=$(( failures + 1 ))
+  fi
+
+  if grep -Fq "\"id\": \"${uuid}\"" "${XRAY_CONFIG}" 2>/dev/null; then
+    health_ok "服务端 UUID 与安装记录一致"
+  else
+    health_bad "服务端配置里的 UUID 与安装记录不一致"
+    failures=$(( failures + 1 ))
+  fi
+
+  local actual_fp
+  actual_fp="$(cert_fingerprint || true)"
+  if cert_covers_domain && [[ -n "${actual_fp}" ]]; then
+    health_ok "证书存在且覆盖伪装域名/IP：${domain}"
+  else
+    health_bad "证书缺失或不覆盖：${domain}"
+    failures=$(( failures + 1 ))
+  fi
+
+  if [[ -n "${actual_fp}" && "${actual_fp}" == "${cert_sha256}" ]]; then
+    health_ok "证书 SHA-256 与安装记录一致"
+  else
+    health_bad "证书 SHA-256 与安装记录不一致（重新运行 install 可刷新客户端配置）"
+    failures=$(( failures + 1 ))
+  fi
+
+  # 4. 在本机起一个临时 Xray 客户端，经回环地址走完整 VLESS + WS + TLS
+  #    连接本机 Xray 服务端，再通过 SOCKS5 访问外网。可验证握手、UUID、证书固定和出口。
+  tmp_dir="$(mktemp -d)"
+  if ! socks_port="$(pick_free_loopback_port)"; then
+    health_bad "找不到可用的本地临时端口"
+    failures=$(( failures + 1 ))
+    rm -rf "${tmp_dir}"
+  else
+    render_client_json "127.0.0.1" "${socks_port}" >"${tmp_dir}/client.json"
+    "${XRAY_BIN}" run -c "${tmp_dir}/client.json" >"${tmp_dir}/client.log" 2>&1 &
+    client_pid=$!
+
+    for (( i=0; i<30; i++ )); do
+      if ! kill -0 "${client_pid}" 2>/dev/null; then
+        break
+      fi
+      if port_open_loopback "${socks_port}"; then
+        ready=1
+        break
+      fi
+      sleep 0.2
+    done
+
+    if [[ "${ready}" != "1" ]]; then
+      health_bad "临时客户端启动失败，无法完成代理链路测试"
+      sed -n '1,8p' "${tmp_dir}/client.log" >&2 || true
+      failures=$(( failures + 1 ))
+    else
+      for url in \
+        "https://www.gstatic.com/generate_204" \
+        "https://cp.cloudflare.com/generate_204" \
+        "http://cp.cloudflare.com/generate_204" \
+        "https://1.1.1.1/cdn-cgi/trace" \
+        "https://api.ipify.org" \
+        "https://www.baidu.com"
+      do
+        code="$(curl --noproxy "" --socks5-hostname "127.0.0.1:${socks_port}" \
+          -sS -o /dev/null -w '%{http_code}' \
+          --connect-timeout 5 --max-time 15 "${url}" 2>/dev/null || true)"
+        if [[ "${code}" == "200" || "${code}" == "204" ]]; then
+          tested_url="${url}"
+          tested_code="${code}"
+          break
+        fi
+      done
+
+      if [[ -n "${tested_url}" ]]; then
+        health_ok "本地回环代理链路正常：TLS / WS 握手通过，经节点访问外网成功（HTTP ${tested_code}）"
+      else
+        health_bad "本地回环代理链路异常：临时客户端无法经节点访问外网"
+        failures=$(( failures + 1 ))
+        direct_code="$(curl --noproxy "" -sS -o /dev/null -w '%{http_code}' \
+          --connect-timeout 5 --max-time 10 "https://www.gstatic.com/generate_204" 2>/dev/null || true)"
+        if [[ "${direct_code}" == "200" || "${direct_code}" == "204" ]]; then
+          warn "VPS 直连外网正常（HTTP ${direct_code}），问题在代理链路；看下面的临时客户端日志。"
+        else
+          warn "VPS 直连测试地址也失败（HTTP ${direct_code:-000}），可能是 VPS 出口 / DNS 问题，未必是节点本身故障。"
+        fi
+        sed -n '1,12p' "${tmp_dir}/client.log" >&2 || true
+      fi
+    fi
+
+    kill "${client_pid}" 2>/dev/null || true
+    wait "${client_pid}" 2>/dev/null || true
+    rm -rf "${tmp_dir}"
+  fi
+
+  printf '\n'
+  if (( failures == 0 )); then
+    ok "健康检查通过：节点工作正常（全部 7 项通过）。"
+    printf '  提示：本项检查走本机回环，云安全组 / 外层防火墙仍需自行确认已放行 TCP %s。\n' "${port}"
+    return 0
+  else
+    warn "健康检查完成：发现 ${failures} 项异常。"
+    return 1
+  fi
+}
+
 do_install() {
   require_root
   command -v systemctl >/dev/null 2>&1 || die "需要 systemd（未找到 systemctl）"
+  if [[ "${assume_yes}" != "1" ]] && can_prompt; then
+    if ! prompt_install_settings; then
+      log "已取消安装"
+      return 0
+    fi
+  fi
   validate_inputs
   install_deps
   ensure_xray
@@ -546,10 +1030,20 @@ do_install() {
     log "沿用已有 / 指定的 UUID"
   fi
 
+  if [[ -z "${XRAY_BIN}" ]]; then
+    find_xray || die "未找到 xray 可执行文件"
+  fi
+  local cert_state="missing"
   if cert_covers_domain; then
+    cert_state="covered"
     log "已有证书覆盖 ${domain}，复用（重装不会改变客户端证书指纹）"
   else
-    log "生成自签证书：CN=${domain}，SAN=DNS:${domain}"
+    cert_state="fresh"
+    local san_prefix="DNS"
+    if is_ip_address "${domain}"; then
+      san_prefix="IP"
+    fi
+    log "生成自签证书：CN=${domain}，SAN=${san_prefix}:${domain}"
     generate_cert
   fi
   cert_sha256="$(cert_fingerprint)" || die "读取证书 SHA-256 指纹失败"
@@ -566,13 +1060,14 @@ do_install() {
   systemctl enable xray >/dev/null 2>&1 || true
   start_xray
   open_firewall_port
+  if [[ "${cert_state}" == "fresh" && -f "${XRAY_CERT}" ]]; then
+    log "新证书：${XRAY_CERT}"
+  fi
 
   if [[ -z "${server_addr}" ]]; then
     server_addr="$(detect_public_ip || true)"
   fi
-  if [[ -z "${cert_sha256}" ]]; then
-    cert_sha256="$(cert_fingerprint || true)"
-  fi
+  validate_server_addr
   write_meta
   write_client_json
   if ! "${XRAY_BIN}" run -test -c "${CLIENT_JSON}" >/dev/null 2>&1; then
@@ -599,14 +1094,10 @@ do_status() {
   printf '伪装域名      : %s\n' "${domain}"
   printf 'WS 路径       : %s\n' "${ws_path}"
   printf '配置文件      : %s\n' "${XRAY_CONFIG}"
-  if command -v ss >/dev/null 2>&1; then
-    local listeners
-    listeners="$(ss -lntp 2>/dev/null || true)"
-    if grep -Eq ":${port}[[:space:]]" <<<"${listeners}"; then
-      printf '端口监听      : 是\n'
-    else
-      printf '端口监听      : 否\n'
-    fi
+  if port_listening_local "${port}"; then
+    printf '端口监听      : 是\n'
+  else
+    printf '端口监听      : 否\n'
   fi
   if [[ "${state}" != "active" ]]; then
     printf '\n最近日志：\n'
@@ -663,13 +1154,174 @@ do_uninstall() {
   fi
 }
 
+confirm_and_uninstall() {
+  require_root
+  local desc answer
+  if [[ "${keep_xray}" == "1" ]]; then
+    desc="仅卸载 xray-atrust 节点，保留 Xray 程序"
+  else
+    desc="卸载 xray-atrust 节点并卸载 Xray"
+  fi
+
+  if [[ "${assume_yes}" != "1" ]] && can_prompt; then
+    if ! read_tty answer "确认${desc}？[y/N]: "; then
+      return 0
+    fi
+    answer="$(lowercase "$(trim "${answer}")")"
+    case "${answer}" in
+      y|yes|是) ;;
+      *)
+        log "已取消卸载"
+        return 0
+        ;;
+    esac
+  fi
+  do_uninstall
+}
+
+uninstall_menu() {
+  require_root
+  can_prompt || die "卸载菜单需要终端（TTY）"
+
+  local choice answer desc
+  while true; do
+    printf '\n================ 卸载节点 ================\n' >/dev/tty
+    if [[ -f "${META_FILE}" ]]; then
+      printf '当前节点：%s:%s\n' "${server_addr:-你的VPS_IP}" "${port}" >/dev/tty
+    else
+      printf '未检测到 xray-atrust 安装记录。\n' >/dev/tty
+    fi
+    printf '  1) 仅卸载本节点，保留 Xray 程序\n' >/dev/tty
+    printf '  2) 完全卸载：本节点 + Xray（默认）\n' >/dev/tty
+    printf '  0) 返回\n' >/dev/tty
+    if ! read_tty choice "请选择 [0-2，回车默认 2]: "; then
+      return 1
+    fi
+    choice="$(trim "${choice}")"
+    case "${choice}" in
+      0)
+        return 0
+        ;;
+      1)
+        keep_xray="1"
+        desc="仅卸载 xray-atrust 节点，保留 Xray 程序"
+        ;;
+      ""|2)
+        keep_xray="0"
+        desc="卸载 xray-atrust 节点并卸载 Xray"
+        ;;
+      *)
+        warn "无效选择：${choice}"
+        continue
+        ;;
+    esac
+
+    if ! read_tty answer "确认${desc}？[y/N]: "; then
+      return 1
+    fi
+    answer="$(lowercase "$(trim "${answer}")")"
+    case "${answer}" in
+      y|yes|是)
+        do_uninstall
+        return 0
+        ;;
+      *)
+        log "已取消卸载"
+        return 0
+        ;;
+    esac
+  done
+}
+
+show_main_menu() {
+  require_root
+  can_prompt || die "交互菜单需要终端（TTY）"
+
+  local choice
+  while true; do
+    printf '\n==============================================\n'
+    printf '  %s %s — 管理菜单\n' "${APP_NAME}" "${VERSION}"
+    printf '==============================================\n'
+    if [[ -f "${META_FILE}" ]]; then
+      printf '  当前节点：%s:%s  伪装域名/IP：%s\n' "${server_addr:-VPS_IP}" "${port}" "${domain}"
+    else
+      printf '  当前状态：尚未安装\n'
+    fi
+    printf '\n'
+    printf '  1) 安装 / 重装节点（免流域名、端口可选可自定义）\n'
+    printf '  2) 查看节点信息 / 导入链接\n'
+    printf '  3) 测试节点健康状况\n'
+    printf '  4) 查看服务状态\n'
+    printf '  5) 卸载节点\n'
+    printf '  0) 退出\n\n'
+    if ! read_tty choice "请选择 [0-5]: "; then
+      printf '\n'
+      break
+    fi
+    choice="$(trim "${choice}")"
+    case "${choice}" in
+      1)
+        do_install || true
+        press_enter
+        ;;
+      2)
+        do_info || true
+        press_enter
+        ;;
+      3)
+        do_health || true
+        press_enter
+        ;;
+      4)
+        do_status || true
+        press_enter
+        ;;
+      5)
+        uninstall_menu || true
+        press_enter
+        ;;
+      0|q|Q|quit|exit)
+        break
+        ;;
+      *)
+        warn "无效选择：${choice}"
+        ;;
+    esac
+  done
+  printf '退出。\n'
+}
+
 main() {
-  local command_name="install"
+  local command_name
+
+  if [[ $# -eq 0 ]]; then
+    init_defaults
+    load_meta
+    if can_prompt; then
+      show_main_menu
+    else
+      assume_yes="1"
+      do_install
+    fi
+    return 0
+  fi
+
   case "${1:-}" in
-    "")                    command_name="install" ;;
-    install|status|info|uninstall) command_name="$1"; shift ;;
-    help|-h|--help)        usage; exit 0 ;;
-    -*)                    command_name="install" ;;
+    help|-h|--help)
+      usage
+      exit 0
+      ;;
+    menu)
+      command_name="menu"
+      shift
+      ;;
+    install|status|info|health|check|test|uninstall)
+      command_name="$1"
+      shift
+      ;;
+    -*)
+      command_name="install"
+      ;;
     *) die "未知命令：$1（用 --help 查看用法）" ;;
   esac
 
@@ -681,7 +1333,9 @@ main() {
     install)   do_install ;;
     status)    do_status ;;
     info)      do_info ;;
-    uninstall) do_uninstall ;;
+    health|check|test) do_health ;;
+    uninstall) confirm_and_uninstall ;;
+    menu)      show_main_menu ;;
   esac
 }
 
