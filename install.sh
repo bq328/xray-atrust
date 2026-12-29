@@ -9,9 +9,10 @@
 set -Eeuo pipefail
 
 APP_NAME="xray-atrust"
-VERSION="1.1.0"
+VERSION="1.2.0"
 DEFAULT_DOMAIN="a-trust.at"
-ALT_DOMAIN="venus.web.telegram.org"
+TELEGRAM_K_DOMAIN="kws2.web.telegram.org"
+TELEGRAM_Z_DOMAIN="zws2.web.telegram.org"
 DEFAULT_PORT="443"
 DEFAULT_PATH="/ws"
 
@@ -55,7 +56,8 @@ trap 'on_err "${LINENO}" "$?"' ERR
 usage() {
   cat <<'EOF'
 xray-atrust — Xray 免流节点一键安装脚本
-支持伪装域名：a-trust.at（默认，Red Bull 免流）/ venus.web.telegram.org / 自定义域名或 IP
+支持伪装域名：a-trust.at（默认，Red Bull）/ kws2.web.telegram.org（Telegram Web K）/
+              zws2.web.telegram.org（Telegram Web A）/ 自定义域名或 IP
 
 用法：
   sudo bash install.sh                     交互管理菜单（终端下）；无终端时默认安装
@@ -68,7 +70,7 @@ xray-atrust — Xray 免流节点一键安装脚本
   sudo bash install.sh help                 显示帮助
 
 install 选项：
-  -d, --domain <域名/IP> 伪装 SNI / Host；默认 a-trust.at，可填 venus.web.telegram.org 或自定义域名/IP
+  -d, --domain <域名/IP> 伪装 SNI / Host；默认 a-trust.at，可填 kws2.web.telegram.org、zws2.web.telegram.org 或自定义域名/IP
       --port <端口>     监听端口，默认 443
       --path <路径>     WebSocket 路径，默认 /ws
       --uuid <UUID>     指定 UUID；默认保留已有 UUID 或自动生成
@@ -82,7 +84,8 @@ install 选项：
 
 示例：
   sudo bash install.sh
-  sudo bash install.sh --domain venus.web.telegram.org --port 8443 --yes
+  sudo bash install.sh --domain kws2.web.telegram.org --port 8443 --yes
+  sudo bash install.sh --domain zws2.web.telegram.org --path /apiws --yes
   sudo bash install.sh --domain 203.0.113.20 --port 443 --server 198.51.100.10 --yes
   sudo bash install.sh --server 203.0.113.10
   sudo bash install.sh health
@@ -416,10 +419,11 @@ prompt_domain_selection() {
   while true; do
     printf '\n请选择免流域名（SNI / Host）：\n' >/dev/tty
     printf '  1) a-trust.at（默认，Red Bull 免流）\n' >/dev/tty
-    printf '  2) venus.web.telegram.org\n' >/dev/tty
-    printf '  3) 自定义域名 / IP\n' >/dev/tty
+    printf '  2) kws2.web.telegram.org（Telegram Web K，DC2）\n' >/dev/tty
+    printf '  3) zws2.web.telegram.org（Telegram Web A，DC2）\n' >/dev/tty
+    printf '  4) 自定义域名 / IP\n' >/dev/tty
     printf '  当前值：%s\n' "${current}" >/dev/tty
-    if ! read_tty choice "请输入序号 [1-3，回车使用 ${current}]: "; then
+    if ! read_tty choice "请输入序号 [1-4，回车使用 ${current}]: "; then
       return 1
     fi
     choice="$(trim "${choice}")"
@@ -429,8 +433,9 @@ prompt_domain_selection() {
     else
       case "${choice}" in
         1) candidate="${DEFAULT_DOMAIN}" ;;
-        2) candidate="${ALT_DOMAIN}" ;;
-        3)
+        2) candidate="${TELEGRAM_K_DOMAIN}" ;;
+        3) candidate="${TELEGRAM_Z_DOMAIN}" ;;
+        4)
           if ! read_tty custom "请输入自定义免流域名或 IP [回车使用 ${current}]: "; then
             return 1
           fi

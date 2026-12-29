@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/bq328/xray-atrust/main/install.sh |
 
 ```text
 ==============================================
-  xray-atrust 1.1.0 — 管理菜单
+  xray-atrust 1.2.0 — 管理菜单
 ==============================================
   1) 安装 / 重装节点（免流域名、端口可选可自定义）
   2) 查看节点信息 / 导入链接
@@ -49,26 +49,30 @@ sudo bash install.sh info     # 命令行子命令也照常可用
 
 ## 新功能一览
 
-### 1. 免流域名三选一
+### 1. 免流域名预设 / 自定义
 
 交互安装时会显示：
 
 ```text
 请选择免流域名（SNI / Host）：
   1) a-trust.at（默认，Red Bull 免流）
-  2) venus.web.telegram.org
-  3) 自定义域名 / IP
+  2) kws2.web.telegram.org（Telegram Web K，DC2）
+  3) zws2.web.telegram.org（Telegram Web A，DC2）
+  4) 自定义域名 / IP
   当前值：a-trust.at
-请输入序号 [1-3，回车使用 a-trust.at]:
+请输入序号 [1-4，回车使用 a-trust.at]:
 ```
 
 - 选 `1`：使用 `a-trust.at`
-- 选 `2`：使用 `venus.web.telegram.org`
-- 选 `3`：手动输入自定义域名或 IP，例如 `example.com`、`203.0.113.20`、`2001:db8::1`（IPv4 / IPv6 都支持）
+- 选 `2`：使用 `kws2.web.telegram.org`（Telegram Web K 旧版 DC2 的当前 WebSocket 入口）
+- 选 `3`：使用 `zws2.web.telegram.org`（Telegram Web A 当前 DC2 的 WebSocket 入口）
+- 选 `4`：手动输入自定义域名或 IP，例如 `example.com`、`203.0.113.20`、`2001:db8::1`（IPv4 / IPv6 都支持）
 - 也支持直接输入域名 / IP，脚本会自动识别
 - 非法输入会提示并重新询问；已有安装直接回车可保留当前值
 
 自定义为 IP 时，证书的 SAN 自动写成 `IP:...`，HTTP Host 对 IPv6 自动加方括号，分享链接参数也会做 URL 编码。
+
+> **关于旧预设 `venus.web.telegram.org`**：Telegram Web K 从 2026-12-25 的构建开始改用 `kws{DC}.web.telegram.org`（`kws1`~`kws5`），Web A 从 2026-12-28 的构建开始改用 `zws{DC}.web.telegram.org`（`zws1`~`zws5`），旧版 `venus/pluto/aurora/vesta/flora.web.telegram.org` 仍保留在兼容 / 回退逻辑中，但已不是新版默认 WebSocket 入口。老域名仍能解析并返回 WebSocket 101，但 Travelgoogoo 等按活跃域名维护白名单的免流可能已把它们移除，表现为节点能连但流量照扣。请优先改用选项 2 / 3；若仍计费，再用选项 4 或 `--domain` 试其他活跃 DC 入口（例如 `kws4.web.telegram.org`、`zws4.web.telegram.org`），并见下文「Telegram 免流域名失效排查」。
 
 ### 2. 端口可自定义，默认 443
 
@@ -117,6 +121,44 @@ sudo bash install.sh health
 
 健康检查退出码：`0` 正常，`1` 有异常。注意第 7 项走本机回环，**不检查云安全组**，外部入口仍需自行确认放行。
 
+## Telegram 免流域名失效排查（Travelgoogoo 等）
+
+`venus.web.telegram.org` 不是 Travelgoogoo 自有的域名，而是 Telegram Web 的旧 WebSocket 入口之一（旧版 Web K/A 的 DC2，证书为 `*.web.telegram.org`，IP `149.154.167.99`，TLS 1.2，ALPN `http/1.1`）。它能解析、能完成 TLS/WSS 握手，不代表还在免流白名单里。
+
+### 为什么可能失效
+
+1. **最可能原因：Telegram 切换了 WebSocket 入口**。2026-12-25 的 Web K 构建在 DC2 使用 `kws2.web.telegram.org`；2026-12-28 的 Web A 构建改用 `zws2.web.telegram.org`。源码中旧 `pluto/venus/aurora/vesta/flora` 仍保留在兼容 / 回退逻辑中，但新版默认 WebSocket 连接不再选它们。若 Travelgoogoo 的 DPI 白名单按「当前活跃的 Telegram Web 域名」更新，老 `venus` 就会被移除：现象是节点本身能连（本机健康检查全绿），但在 Travelgoogoo eSIM 上走流量会被计费。
+2. **运营商侧从 SNI 白名单收紧为 IP / 路径 / 指纹等更严格匹配**：如果换成新域名后仍计费，说明它不再接受任意 VPS IP 的「只伪装 SNI/Host」，而是校验 Telegram 的 IP 段、`/apiws` 路径、`Sec-WebSocket-Protocol: binary` 子协议或 TLS 指纹。旧 `venus` 入口只支持 TLS 1.2，不能直接切到 REALITY。
+3. **其他排查项**：eSIM 套餐/365 天会员是否有效、是否触发 Fair Usage（异常高流量/长期漫游）、当前漫游网络是否换了上游、以及 VPS IP 端口是否被运营商单独限速或阻断。
+
+### 解决方法（按优先级试）
+
+先用当前活跃的 Telegram WebSocket 入口做 SNI/Host，仍用本项目的自签 VLESS + WS + TLS（它支持 TLS 1.2，`kws*`/`zws*` 也一样），**不需要 REALITY**：
+
+```bash
+# 首选：Telegram Web K DC2（当前主入口之一）
+sudo bash install.sh install --domain kws2.web.telegram.org --path /ws --yes
+
+# 备选：Telegram Web A DC2
+sudo bash install.sh install --domain zws2.web.telegram.org --path /ws --yes
+
+# 若你的 Telegram 账号/运营商落在其他 DC，可试对应活跃入口：
+# kws1/3/5、zws1/3/5、kws4、zws4
+```
+
+只需换 SNI/Host，**客户端地址仍是 VPS_IP**；换 `--domain` 会自动重签证书并更新客户端 JSON。之后重新复制 VLESS 链接或手动把图形客户端的 SNI/Host 改成新域名，iOS/Android 上先关 Wi-Fi 小额测流量是否仍计费。
+
+若新域名还是照扣：
+
+```bash
+# 更像真实 Telegram Web：把路径也对齐为 /apiws
+sudo bash install.sh install --domain kws2.web.telegram.org --path /apiws --yes
+```
+
+并在测试期关闭 QUIC/UDP（只走 TCP 443）、只测几十 MB。若多个新域名 + `/apiws` 都不免流，基本可判定 Travelgoogoo 已改为 IP/DPI 级别校验，仅靠换域名无法解决；需要在免流侧用能落到 Telegram 白名单 IP/特征的中转，或直接问 Travelgoogoo 客服当前 unlimited messaging 支持的域名/IP 清单。
+
+> 说明：新版 `kws2` / `zws2` 与旧版 `venus` 一样都是 TLS 1.2、ALPN `http/1.1`、证书 `*.web.telegram.org`，所以脚本生成的 WS + TLS 配置无需改变协议。老 `venus` 仍能解析并返回 WebSocket 101，因此「域名 ping 得通」不能证明它还有免流效力。
+
 ## 脚本做了什么
 
 - 自动安装 Xray 官方脚本
@@ -146,7 +188,7 @@ sudo bash install.sh help                     # 显示帮助
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `-d, --domain <域名/IP>` | `a-trust.at` | 伪装 SNI / Host / 证书域名；接受 `a-trust.at`、`venus.web.telegram.org`、任意域名或 IPv4 / IPv6 |
+| `-d, --domain <域名/IP>` | `a-trust.at` | 伪装 SNI / Host / 证书域名；接受 `a-trust.at`、`kws2.web.telegram.org`、`zws2.web.telegram.org`、任意域名或 IPv4 / IPv6 |
 | `--port <端口>` | `443` | Xray 监听端口（TCP），范围 1-65535 |
 | `--path <路径>` | `/ws` | WebSocket 路径；只允许字母、数字、`/`、`_`、`-` |
 | `--uuid <UUID>` | 沿用已有或自动生成 | 指定固定 UUID |
@@ -158,7 +200,7 @@ sudo bash install.sh help                     # 显示帮助
 | `-y, --yes, --non-interactive` | — | 不询问，直接使用命令行参数 / 已保存值 / 默认值 |
 | `-h, --help` | — | 显示帮助 |
 
-> 命令行模式下 `--domain` 要填真实的域名或 IP，不是序号；序号 `1/2/3` 只用于交互菜单。只要传了 `--domain` 就不会再询问域名，传了 `--port` 就不会再询问端口。
+> 命令行模式下 `--domain` 要填真实的域名或 IP，不是序号；序号 `1/2/3/4` 只用于交互菜单。只要传了 `--domain` 就不会再询问域名，传了 `--port` 就不会再询问端口。
 
 ### 示例
 
@@ -167,7 +209,10 @@ sudo bash install.sh help                     # 显示帮助
 sudo bash install.sh install --yes
 
 # 选项 2 域名 + 自定义端口 8443（全自动）
-sudo bash install.sh install --domain venus.web.telegram.org --port 8443 --server 203.0.113.10 --yes
+sudo bash install.sh install --domain kws2.web.telegram.org --port 8443 --server 203.0.113.10 --yes
+
+# 选项 3 域名（Telegram Web A 当前入口）
+sudo bash install.sh install --domain zws2.web.telegram.org --server 203.0.113.10 --yes
 
 # 自定义域名，端口默认 443
 sudo bash install.sh install --domain example.com --server 203.0.113.10 --yes
@@ -208,7 +253,7 @@ curl -fsSL "$BASE" | sudo bash -s -- health
 | 流控 / Flow | 留空（这套是 WS，不是 Vision） |
 | 传输 | `ws` |
 | 路径 | 默认 `/ws` |
-| Host | `a-trust.at`（或你选择的 `venus.web.telegram.org` / 自定义域名或 IP） |
+| Host | `a-trust.at`（或你选择的 `kws2.web.telegram.org` / `zws2.web.telegram.org` / 自定义域名或 IP） |
 | TLS / Security | `tls` |
 | SNI / Peer | 同 Host |
 | ALPN | `http/1.1` |
@@ -273,7 +318,7 @@ xray run -c ./client.json
 
 1. 在 VPS 上执行 `sudo bash install.sh health`，先看 7 项里哪项失败；或 `sudo bash install.sh status`。
 2. 云厂商安全组 / 外层防火墙放行 TCP 443（或你自定义的端口）。
-3. 客户端地址必须是 `VPS_IP`，不是伪装域名；SNI 和 Host 才是 `a-trust.at` / `venus.web.telegram.org` / 自定义值。
+3. 客户端地址必须是 `VPS_IP`，不是伪装域名；SNI 和 Host 才是 `a-trust.at` / `kws2.web.telegram.org` / `zws2.web.telegram.org` / 自定义值。
 4. 图形客户端必须打开「允许不安全 / 跳过证书验证」。
 5. 看服务端日志：`journalctl -u xray -n 50 --no-pager`。
 
@@ -300,7 +345,7 @@ xray run -c ./client.json
 ## 已验证
 
 - `bash -n`、ShellCheck 0.12.0 零警告
-- 使用 Xray-core v26.11.9 校验：`a-trust.at`、`venus.web.telegram.org`、自定义 IPv4、自定义 IPv6 四种目标的生成配置均 `Configuration OK`
+- 使用 Xray-core v26.11.9 校验：`a-trust.at`、`kws2.web.telegram.org`、`zws2.web.telegram.org`、自定义 IPv4、自定义 IPv6 五种目标的生成配置均 `Configuration OK`
 - 在回环环境实测健康检查通过：临时客户端经 VLESS + WS + TLS 与证书固定连接到本机 Xray，再访问外网成功
 
 ## License
